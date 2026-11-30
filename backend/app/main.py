@@ -30,6 +30,7 @@ class Base(DeclarativeBase): pass
 class User(Base):
  __tablename__='users'
  id=Column(String,primary_key=True); role=Column(String,nullable=False); name=Column(String,nullable=False); phone=Column(String,unique=True,nullable=False); pin_hash=Column(String,nullable=False); email=Column(String,nullable=True,unique=True); password_hash=Column(String,nullable=True)
+ credential_version=Column(Integer,default=0,nullable=False)
  language=Column(String,default='en'); license_no=Column(String,default=''); vehicle=Column(String,default=''); vehicle_plate=Column(String,default=''); face_path=Column(String,default=''); license_path=Column(String,default=''); approved=Column(Boolean,default=True)
  shift_start=Column(DateTime(timezone=True)); shift_end=Column(DateTime(timezone=True)); lat=Column(Float); lng=Column(Float); last_gps=Column(DateTime(timezone=True)); last_gps_received_at=Column(DateTime(timezone=True)); last_vehicle=Column(String,default='')
  pin_change_required=Column(Boolean,default=False); shift_expected=Column(String,default='09:00'); shift_end_expected=Column(String,default='18:00'); license_verified=Column(Boolean,default=False); license_review_note=Column(String,default=''); license_inspected_at=Column(DateTime(timezone=True)); license_inspected_by=Column(String,default=''); active=Column(Boolean,default=True); face_review_status=Column(String,default='not_submitted'); face_review_note=Column(String,default='')
@@ -98,7 +99,7 @@ Base.metadata.create_all(engine)
 # Back up the SQLite file before deployment; no existing rows are removed.
 with engine.begin() as connection:
  for table, additions in {
-  'users': {'last_gps_received_at':'TIMESTAMP','email':'VARCHAR','password_hash':'VARCHAR','pin_change_required':'BOOLEAN DEFAULT 0','shift_end_expected':"VARCHAR DEFAULT '18:00'",'license_path':'VARCHAR','license_verified':'BOOLEAN DEFAULT 0','license_review_note':"VARCHAR DEFAULT ''",'license_inspected_at':'DATETIME','license_inspected_by':"VARCHAR DEFAULT ''",'active':'BOOLEAN DEFAULT 1','face_review_status':"VARCHAR DEFAULT 'not_submitted'",'face_review_note':"VARCHAR DEFAULT ''"},
+  'users': {'credential_version':'INTEGER NOT NULL DEFAULT 0','last_gps_received_at':'TIMESTAMP','email':'VARCHAR','password_hash':'VARCHAR','pin_change_required':'BOOLEAN DEFAULT 0','shift_end_expected':"VARCHAR DEFAULT '18:00'",'license_path':'VARCHAR','license_verified':'BOOLEAN DEFAULT 0','license_review_note':"VARCHAR DEFAULT ''",'license_inspected_at':'DATETIME','license_inspected_by':"VARCHAR DEFAULT ''",'active':'BOOLEAN DEFAULT 1','face_review_status':"VARCHAR DEFAULT 'not_submitted'",'face_review_note':"VARCHAR DEFAULT ''"},
   'tasks': {'route_alternatives_json':"TEXT DEFAULT '[]'",'late_reason':"TEXT DEFAULT ''",'late_reason_at':'DATETIME','otp_attempts':'INTEGER DEFAULT 0'},
   'attendance': {'attendance_type':"VARCHAR DEFAULT 'office'",'distance_from_office_m':'FLOAT','gps_accuracy_m':'FLOAT','verification_state':"VARCHAR DEFAULT 'not_configured'"},
   'gps': {'accuracy_m':'FLOAT','speed_mps':'FLOAT','captured_at':'TIMESTAMP','sample_id':'VARCHAR'},
@@ -128,6 +129,7 @@ def require(authorization:Optional[str]=Header(None),s:Session=Depends(db)):
  if body.get('scope')=='enrollment':err(403,'Enrollment token cannot access driver or manager APIs')
  u=s.get(User,uid)
  if not u or not u.active or not u.approved:err(403,'Account not approved or inactive')
+ if u.role=='driver' and body.get('cv',0)!=(u.credential_version or 0):err(401,'Session expired. Sign in again.')
  if u.role=='driver' and not u.license_verified:err(403,'Driving licence verification required before driver access')
  return u
 def manager(u=Depends(require)):
@@ -139,7 +141,7 @@ def super_admin(u=Depends(require)):
 def driver(u=Depends(require)):
  if u.role!='driver':err(403,'Driver only')
  return u
-def token(u):return jwt.encode({'sub':u.id,'role':u.role,'exp':now()+timedelta(hours=12)},JWT_SECRET,algorithm='HS256')
+def token(u):return jwt.encode({'sub':u.id,'role':u.role,'cv':u.credential_version or 0,'exp':now()+timedelta(hours=12)},JWT_SECRET,algorithm='HS256')
 def iso(d): return d.isoformat()+'Z' if d and d.tzinfo is None else d.isoformat() if d else None
 
 def license_status(u):
@@ -374,7 +376,7 @@ def login(x:Login,s:Session=Depends(db)):
  if not u or u.role!='driver' or not check_pin(x.pin,u.pin_hash):err(401,'Invalid driver phone or PIN')
  if u.active is False:err(403,'Account suspended')
  if u.role=='driver' and (not u.approved or not u.license_verified):
-  limited=jwt.encode({'sub':u.id,'scope':'enrollment','exp':now()+timedelta(hours=24)},JWT_SECRET,algorithm='HS256')
+  limited=jwt.encode({'sub':u.id,'scope':'enrollment','cv':u.credential_version or 0,'exp':now()+timedelta(hours=24)},JWT_SECRET,algorithm='HS256')
   return {'access_token':limited,'enrollment_only':True,'user':safe_user(u)}
  if not u.approved:err(403,'Account awaiting approval')
  return {'access_token':token(u),'user':safe_user(u)}
@@ -417,6 +419,7 @@ def onboarding_user(authorization:Optional[str]=Header(None),s:Session=Depends(d
  except Exception:err(401,'Invalid or expired enrollment token')
  u=s.get(User,body['sub'])
  if not u or u.role!='driver':err(404,'Driver not found')
+ if body.get('cv',0)!=(u.credential_version or 0):err(401,'Session expired. Sign in again.')
  return u
 
 @app.get('/api/onboarding/status')
@@ -1228,6 +1231,7 @@ def pin_change_actor(authorization:Optional[str]=Header(None),s:Session=Depends(
  except Exception:err(401,'Invalid token')
  u=s.get(User,body.get('sub'))
  if not u or u.active is False:err(403,'Account unavailable')
+ if u.role=='driver' and body.get('cv',0)!=(u.credential_version or 0):err(401,'Session expired. Sign in again.')
  return u
 
 class PasswordChange(BaseModel):
@@ -1573,3 +1577,6 @@ from . import marketplace, shopify_marketplace
 Base.metadata.create_all(engine)
 app.include_router(marketplace.router)
 app.include_router(shopify_marketplace.router)
+from . import recovery
+Base.metadata.create_all(engine)
+app.include_router(recovery.router)

@@ -208,10 +208,10 @@ def disconnect(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
     return {'state':'disconnected','notice':'Local credentials removed. Uninstall KRIYA360 in Shopify to revoke the app installation.'}
 
 
-def token_for(st,cid,sec,cipher,s):
+def token_for(st,cid,sec,cipher,s,force_refresh=False):
     if st.state!='connected' or not st.encrypted_token or not st.encrypted_refresh:core.err(409,'Reconnect the Shopify store')
     try:
-        if st.token_expires_at and core.naive(st.token_expires_at)>core.naive(core.now()+timedelta(minutes=5)):
+        if not force_refresh and st.token_expires_at and core.naive(st.token_expires_at)>core.naive(core.now()+timedelta(minutes=5)):
             return cipher.decrypt(st.encrypted_token.encode()).decode()
         if not st.refresh_expires_at or core.naive(st.refresh_expires_at)<=core.naive(core.now()):core.err(409,'Shopify access expired. Reconnect the store.')
         refresh=cipher.decrypt(st.encrypted_refresh.encode()).decode()
@@ -240,13 +240,25 @@ def sync_orders(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
     cid,sec,redirect,version,cipher=settings();mp.rate(s,'shop-sync:'+m.id,10,600)
     st=owned_store(s,m,shop,True);token=token_for(st,cid,sec,cipher,s);shop=st.shop
     # Bounded on-demand import: order identifiers/status only, no protected shipping PII.
-    cursor=None;count=0;pages=0;has_more=False
+    cursor=None;count=0;pages=0;has_more=False;refreshed=False
     try:
         with httpx.Client(timeout=20,follow_redirects=False) as client:
             for _ in range(10):
                 response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':QUERY,'variables':{'after':cursor}})
+                if response.status_code==401 and not refreshed:
+                    # A token may be revoked or expire before its recorded deadline.
+                    current=owned_store(s,m,shop,True)
+                    token=token_for(current,cid,sec,cipher,s,force_refresh=True);refreshed=True
+                    response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':QUERY,'variables':{'after':cursor}})
+                if response.status_code==401:core.err(409,'Shopify authorization expired or revoked. Reconnect the store.')
+                if response.status_code==403:core.err(403,'Shopify order access denied. Check read_orders scope and app approval.')
+                if response.status_code==429:core.err(429,'Shopify rate limit reached. Retry shortly.')
                 response.raise_for_status();body=response.json()
-                if body.get('errors'):core.err(502,'Shopify order access rejected. Check granted scopes.')
+                if body.get('errors'):
+                    codes={str(e.get('extensions',{}).get('code','')) for e in body['errors'] if isinstance(e,dict)}
+                    if 'THROTTLED' in codes:core.err(429,'Shopify rate limit reached. Retry shortly.')
+                    if 'ACCESS_DENIED' in codes:core.err(403,'Shopify order access denied. Check read_orders scope and app approval.')
+                    core.err(502,'Shopify order query rejected. Ask management to check the configured API version and app permissions.')
                 result=body['data']['orders'];nodes=result['nodes'];page=result['pageInfo'];pages+=1
                 current=owned_store(s,m,shop,True)
                 if current.state!='connected':core.err(409,'Store disconnected during synchronization')
@@ -256,7 +268,7 @@ def sync_orders(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
                 has_more=bool(page['hasNextPage']);cursor=page.get('endCursor')
                 if not has_more:break
                 if not cursor:core.err(502,'Shopify pagination failed')
-    except (httpx.HTTPError,ValueError,KeyError,TypeError):s.rollback();core.err(502,'Shopify synchronization interrupted. Retry safely.')
+    except (httpx.HTTPError,ValueError,KeyError,TypeError,AttributeError):s.rollback();core.err(502,'Shopify synchronization interrupted. Retry safely.')
     return {'synced':count,'pages':pages,'more_orders_available':has_more,'mode':'read_only_order_summaries'}
 
 @router.get('/stores/{shop}/orders')

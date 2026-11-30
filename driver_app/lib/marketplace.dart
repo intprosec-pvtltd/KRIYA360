@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'account_recovery.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -60,13 +61,14 @@ class _MerchantApi {
         r.headers['Content-Type'] = 'application/json';
         r.body = jsonEncode(data);
       }
-      final response = await http.Response.fromStream(await client.send(r).timeout(const Duration(seconds: 40))).timeout(const Duration(seconds: 40));
+      final timeout = Duration(seconds: path.endsWith('/sync') ? 240 : 40);
+      final response = await http.Response.fromStream(await client.send(r).timeout(timeout)).timeout(timeout);
       dynamic result;
       try { result = jsonDecode(response.body); } catch (_) { result = null; }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final code = response.statusCode;
         final detail = result is Map ? result['detail'] : null;
-        throw MarketFailure(code >= 500 ? 'Service temporarily unavailable or not yet configured. Please try again.' : code == 429 ? 'Too many requests. Try again shortly.' : detail is String ? detail : 'Check the details and try again.', code);
+        throw MarketFailure(code >= 500 ? (detail is String && detail.startsWith('Shopify ') ? detail : 'Service temporarily unavailable or not yet configured. Please try again.') : code == 429 ? 'Too many requests. Try again shortly.' : detail is String ? detail : 'Check the details and try again.', code);
       }
       if (result == null) throw const MarketFailure('Unexpected server response. Please try again.');
       return result;
@@ -276,7 +278,7 @@ class _MerchantScreenState extends State<MerchantScreen> {
     if(_loading)return const Scaffold(body:Center(child:CircularProgressIndicator()));
     if(_error!=null)return Scaffold(appBar:AppBar(title:const Text('Merchant')),body:Center(child:Padding(padding:const EdgeInsets.all(20),child:_ErrorCard(_error!,retry:_restore))));
     final m=_merchant;
-    if(m==null)return _MerchantAuth(onAuth:_auth);
+    if(m==null)return _MerchantAuth(onAuth:_auth,origin:widget.apiOrigin);
     if(m['state']!='approved')return Scaffold(appBar:AppBar(title:const Text('Merchant verification')),body:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:Column(children:[Icon(m['state']=='pending'?Icons.hourglass_top:Icons.info_outline,size:64,color:_orange),const SizedBox(height:16),Text('Account ${_stateText(m['state'])}',style:const TextStyle(fontSize:24,fontWeight:FontWeight.bold,color:_navy)),const SizedBox(height:10),Text(m['state']=='pending'?'Management must verify your business and contact information before you can book a driver.':_text(m['review_note']).isEmpty?'Contact management for account assistance.':_text(m['review_note']),textAlign:TextAlign.center),const SizedBox(height:20),FilledButton(style:_primary(),onPressed:_restore,child:const Text('Check approval status')),TextButton(onPressed:_logout,child:const Text('Sign out'))]))));
     return _MerchantHome(api:_authorizedCall,origin:widget.apiOrigin,merchant:m,onMerchant:(v)=>setState(()=>_merchant=v),onLogout:_logout);
   }
@@ -284,7 +286,8 @@ class _MerchantScreenState extends State<MerchantScreen> {
 
 class _MerchantAuth extends StatefulWidget {
   final Future<void> Function(String,Map<String,dynamic>) onAuth;
-  const _MerchantAuth({required this.onAuth});
+  final String origin;
+  const _MerchantAuth({required this.onAuth,required this.origin});
   @override
   State<_MerchantAuth> createState()=>_MerchantAuthState();
 }
@@ -311,7 +314,7 @@ class _MerchantAuthState extends State<_MerchantAuth>{
     finally{if(mounted)setState(()=>_busy=false);}
   }
   @override
-  Widget build(BuildContext context)=>Scaffold(backgroundColor:_bg,appBar:AppBar(title:const Text('Merchant account')),body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:500),child:Form(key:_form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[Image.asset('assets/signin_logo.png',height:85),const SizedBox(height:18),Text(_register?'Set up your business':'Welcome, merchant!',style:const TextStyle(color:_navy,fontSize:28,fontWeight:FontWeight.w900)),const SizedBox(height:8),Text(_register?'Complete your account and pickup details. Management will review your registration.':'Sign in to discover nearby drivers and manage deliveries.'),const SizedBox(height:20),if(_error!=null)_ErrorCard(_error!),_field(_email,'Email address',type:TextInputType.emailAddress),_field(_password,'Password',obscure:!_show,suffix:IconButton(tooltip:_show?'Hide password':'Show password',onPressed:()=>setState(()=>_show=!_show),icon:Icon(_show?Icons.visibility_off:Icons.visibility))),if(_register)...[_field(_name,'Your name'),_field(_business,'Business or shop name'),DropdownButtonFormField<String>(initialValue:_type,decoration:const InputDecoration(labelText:'Business type'),items:const [DropdownMenuItem(value:'individual',child:Text('Individual seller')),DropdownMenuItem(value:'retail',child:Text('Retail shop')),DropdownMenuItem(value:'company',child:Text('Company')),DropdownMenuItem(value:'online',child:Text('Online store'))],onChanged:(v){if(v!=null)setState(()=>_type=v);}),const SizedBox(height:12),_field(_phone,'Mobile number',type:TextInputType.phone),_LocationFields(address:_address,lat:_lat,lng:_lng,label:'Pickup'),CheckboxListTile(contentPadding:EdgeInsets.zero,value:_consent,onChanged:(v)=>setState(()=>_consent=v??false),title:const Text('I consent to using my account, contact and pickup information to review my registration and arrange deliveries.'),controlAffinity:ListTileControlAffinity.leading)],const SizedBox(height:8),FilledButton(style:_primary(),onPressed:_busy?null:_submit,child:_busy?_spin():Text(_register?'Submit registration':'Sign in')),TextButton(onPressed:_busy?null:()=>setState((){_register=!_register;_error=null;}),child:Text(_register?'Already registered? Sign in':'Create merchant account')),const Text('Shopify store authorization is available after KRIYA360 account approval. KRIYA360 never requests your Shopify password.',textAlign:TextAlign.center,style:TextStyle(color:Colors.blueGrey,fontSize:12))])))))));
+  Widget build(BuildContext context)=>Scaffold(backgroundColor:_bg,appBar:AppBar(title:const Text('Merchant account')),body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:500),child:Form(key:_form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[Image.asset('assets/signin_logo.png',height:85),const SizedBox(height:18),Text(_register?'Set up your business':'Welcome, merchant!',style:const TextStyle(color:_navy,fontSize:28,fontWeight:FontWeight.w900)),const SizedBox(height:8),Text(_register?'Complete your account and pickup details. Management will review your registration.':'Sign in to discover nearby drivers and manage deliveries.'),const SizedBox(height:20),if(_error!=null)_ErrorCard(_error!),_field(_email,'Email address',type:TextInputType.emailAddress),_field(_password,'Password',obscure:!_show,suffix:IconButton(tooltip:_show?'Hide password':'Show password',onPressed:()=>setState(()=>_show=!_show),icon:Icon(_show?Icons.visibility_off:Icons.visibility))),if(!_register)TextButton(onPressed:_busy?null:()async{final ok=await Navigator.push<bool>(context,MaterialPageRoute(builder:(_)=>AccountRecovery(origin:widget.origin,role:'merchant',identifier:_email.text.trim())));if(mounted&&ok==true){_password.clear();_notice(context,'Password reset. Sign in with your new password.');}},child:const Text('Forgot password?')),if(_register)...[_field(_name,'Your name'),_field(_business,'Business or shop name'),DropdownButtonFormField<String>(initialValue:_type,decoration:const InputDecoration(labelText:'Business type'),items:const [DropdownMenuItem(value:'individual',child:Text('Individual seller')),DropdownMenuItem(value:'retail',child:Text('Retail shop')),DropdownMenuItem(value:'company',child:Text('Company')),DropdownMenuItem(value:'online',child:Text('Online store'))],onChanged:(v){if(v!=null)setState(()=>_type=v);}),const SizedBox(height:12),_field(_phone,'Mobile number',type:TextInputType.phone),_LocationFields(address:_address,lat:_lat,lng:_lng,label:'Pickup'),CheckboxListTile(contentPadding:EdgeInsets.zero,value:_consent,onChanged:(v)=>setState(()=>_consent=v??false),title:const Text('I consent to using my account, contact and pickup information to review my registration and arrange deliveries.'),controlAffinity:ListTileControlAffinity.leading)],const SizedBox(height:8),FilledButton(style:_primary(),onPressed:_busy?null:_submit,child:_busy?_spin():Text(_register?'Submit registration':'Sign in')),TextButton(onPressed:_busy?null:()=>setState((){_register=!_register;_error=null;}),child:Text(_register?'Already registered? Sign in':'Create merchant account')),const Text('Shopify store authorization is available after KRIYA360 account approval. KRIYA360 never requests your Shopify password.',textAlign:TextAlign.center,style:TextStyle(color:Colors.blueGrey,fontSize:12))])))))));
 }
 
 Future<void> _callPhone(BuildContext context,String phone)async{
@@ -350,6 +353,13 @@ class _MerchantHomeState extends State<_MerchantHome>{
     }catch(e){if(mounted)setState(()=>_error=_message(e));}
     finally{if(mounted){setState(()=>_busy=false);if(tab!=_tab){unawaited(_load());}}}
   }
+  Future<void> _showNotifications() async {
+    try {
+      final rows = _rows(await widget.api('/marketplace/bookings','GET',null));
+      if (!mounted) return;
+      await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(ctx)=>SafeArea(child:SizedBox(height:MediaQuery.sizeOf(ctx).height*.65,child:Column(children:[const ListTile(title:Text('Notifications — delivery updates',style:TextStyle(fontWeight:FontWeight.bold))),Expanded(child:rows.isEmpty?const Center(child:Text('No delivery updates yet.')):ListView(children:[for(final b in rows)ListTile(leading:const Icon(Icons.notifications_outlined),title:Text(_text(b['title'])),subtitle:Text('${_stateText(b['state'])}${_text(b['problem']).isEmpty?'':' • ${_text(b['problem'])}'}'),onTap:(){Navigator.pop(ctx);setState(()=>_tab=1);_load();})]))]))));
+    } catch(e) {if(mounted)_notice(context,_message(e));}
+  }
   Future<void> _editPickup()async{
     final result=await Navigator.of(context).push<Map<String,dynamic>>(MaterialPageRoute(builder:(_)=>_PickupEdit(merchant:widget.merchant,api:widget.api)));
     if(!mounted||result==null)return;widget.onMerchant(result);setState(()=>_drivers=[]);await _load();
@@ -370,11 +380,12 @@ class _MerchantHomeState extends State<_MerchantHome>{
   }
   Future<void> _action(String path,{Map<String,dynamic>? data})async{
     if(_busy)return;setState(()=>_busy=true);
-    try{await widget.api(path,'POST',data);if(mounted)_notice(context,'Updated successfully.');}catch(e){if(mounted)_notice(context,_message(e));}
+    try{final result=await widget.api(path,'POST',data);if(mounted)_notice(context,path.endsWith('/sync')&&result is Map?'Synced ${result['synced']} orders.${result['more_orders_available']==true?' More orders may be available.':''}':'Updated successfully.');}catch(e){if(mounted)_notice(context,_message(e));}
     finally{if(mounted){setState(()=>_busy=false);await _load();}}
   }
   Future<void> _connect()async{
-    final shop=await _ask(context,'Connect Shopify store','Store domain (name.myshopify.com)');if(shop==null||!mounted)return;
+    if(!mounted||_busy)return;
+    final shop=await _ask(context,'Connect Shopify store','Store domain (name.myshopify.com)');if(shop==null||!mounted||_busy)return;
     setState(()=>_busy=true);
     try{final r=_object(await widget.api('/integrations/shopify/connect','POST',{'shop':shop}));final url=Uri.parse(_text(r['authorization_url']));final origin=Uri.parse(widget.origin);
       if(url.scheme!='https'||url.host!=origin.host||url.port!=origin.port||url.path!='/api/integrations/shopify/authorize')throw const MarketFailure('Unexpected store authorization address.');
@@ -463,7 +474,7 @@ class _MerchantHomeState extends State<_MerchantHome>{
     Center(child: Image.asset('assets/company_logo.png', width: 120, height: 42, fit: BoxFit.contain, semanticLabel: 'IntProSec company logo')),
   ]);
   @override
-  Widget build(BuildContext context)=>Scaffold(backgroundColor:_bg,appBar:AppBar(title:const Text('KRIYA360 Merchant'),actions:[IconButton(tooltip:'Refresh',onPressed:_busy?null:_load,icon:const Icon(Icons.refresh))]),body:SafeArea(child:RefreshIndicator(onRefresh:_load,child:ListView(physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(14),children:[if(_busy)const LinearProgressIndicator(),if(_error!=null)_ErrorCard(_error!,retry:_load),switch(_tab){0=>_nearby(),1=>_deliveries(),2=>_storePage(),_=>_profile()}]))),bottomNavigationBar:NavigationBar(selectedIndex:_tab,onDestinationSelected:(v){setState((){_tab=v;_error=null;});_load();},destinations:const [NavigationDestination(icon:Icon(Icons.local_shipping_outlined),label:'Drivers'),NavigationDestination(icon:Icon(Icons.inventory_2_outlined),label:'Deliveries'),NavigationDestination(icon:Icon(Icons.storefront_outlined),label:'Stores'),NavigationDestination(icon:Icon(Icons.person_outline),label:'Profile')]));
+  Widget build(BuildContext context)=>Scaffold(backgroundColor:_bg,appBar:AppBar(title:const Text('KRIYA360 Merchant'),actions:[IconButton(tooltip:'Notifications',onPressed:_showNotifications,icon:const Icon(Icons.notifications_none_rounded)),IconButton(tooltip:'Refresh',onPressed:_busy?null:_load,icon:const Icon(Icons.refresh))]),body:SafeArea(child:RefreshIndicator(onRefresh:_load,child:ListView(physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(14),children:[if(_busy)const LinearProgressIndicator(),if(_error!=null)_ErrorCard(_error!,retry:_load),switch(_tab){0=>_nearby(),1=>_deliveries(),2=>_storePage(),_=>_profile()}]))),bottomNavigationBar:NavigationBar(selectedIndex:_tab,onDestinationSelected:(v){setState((){_tab=v;_error=null;});_load();},destinations:const [NavigationDestination(icon:Icon(Icons.local_shipping_outlined),label:'Drivers'),NavigationDestination(icon:Icon(Icons.inventory_2_outlined),label:'Deliveries'),NavigationDestination(icon:Icon(Icons.storefront_outlined),label:'Stores'),NavigationDestination(icon:Icon(Icons.person_outline),label:'Profile')]));
 }
 
 class _PickupEdit extends StatefulWidget{
@@ -513,10 +524,95 @@ class _ShopOrdersState extends State<_ShopOrders>{
   @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Shopify orders'),actions:[IconButton(tooltip:'Refresh',onPressed:_busy?null:_load,icon:const Icon(Icons.refresh))]),body:ListView(padding:const EdgeInsets.all(16),children:[if(_busy)const LinearProgressIndicator(),if(_error!=null)_ErrorCard(_error!,retry:_load),if(_orders.isEmpty&&!_busy)const Text('No synchronized orders. Return to Stores and choose Sync orders.'),for(final o in _orders)Card(child:ListTile(title:Text(_text(o['name'])),subtitle:Text(o['cancelled']==true?'Cancelled':_stateText(o['fulfillment_status'])),trailing:TextButton(onPressed:o['booking_eligible']==true?()async{await widget.onBook(o);if(context.mounted)Navigator.pop(context);}:null,child:const Text('Book pickup'))))]));
 }
 
-Future<String?> _ask(BuildContext context,String title,String label,{TextInputType? type})async{
-  final c=TextEditingController();
-  try{return await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(title:Text(title),content:TextField(controller:c,keyboardType:type,autofocus:true,decoration:InputDecoration(labelText:label)),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:(){if(c.text.trim().isNotEmpty)Navigator.pop(ctx,c.text.trim());},child:const Text('Continue'))]));}finally{c.dispose();}
+Future<String?> _ask(
+  BuildContext context,
+  String title,
+  String label, {
+  TextInputType? type,
+}) {
+  return showDialog<String>(
+    context: context,
+    builder: (_) => _SafeMarketInputDialog(
+      title: title,
+      label: label,
+      inputType: type,
+    ),
+  );
 }
+
+class _SafeMarketInputDialog extends StatefulWidget {
+  final String title;
+  final String label;
+  final TextInputType? inputType;
+
+  const _SafeMarketInputDialog({
+    required this.title,
+    required this.label,
+    this.inputType,
+  });
+
+  @override
+  State<_SafeMarketInputDialog> createState() =>
+      _SafeMarketInputDialogState();
+}
+
+class _SafeMarketInputDialogState
+    extends State<_SafeMarketInputDialog> {
+  final TextEditingController _controller =
+      TextEditingController();
+
+  bool _submitted = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (!mounted || _submitted) return;
+
+    final value = _controller.text.trim();
+
+    if (value.isEmpty) return;
+
+    _submitted = true;
+    FocusScope.of(context).unfocus();
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        keyboardType: widget.inputType,
+        autofocus: true,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _submit(),
+        decoration: InputDecoration(
+          labelText: widget.label,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () {
+            if (_submitted || !mounted) return;
+            _submitted = true;
+            Navigator.of(context).pop();
+          },
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: const Text('Continue'),
+        ),
+      ],
+    );
+  }
+}
+
 Future<bool> _confirm(BuildContext context,String message)async=>await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:const Text('Confirm action'),content:Text(message),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Go back')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Confirm'))]))??false;
 
 class _ChatPage extends StatefulWidget{

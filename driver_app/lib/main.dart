@@ -14,6 +14,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'driver_notifications.dart';
+import 'account_recovery.dart';
 import 'marketplace.dart';
 
 const navy = Color(0xff081F45),
@@ -954,9 +955,12 @@ class _LoginPageState extends State<LoginPage> {
   final phone = TextEditingController(), pin = TextEditingController();
   bool busy = false;
   @override
+  void dispose() { phone.dispose(); pin.dispose(); super.dispose(); }
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
         backgroundColor: Colors.white,
+        appBar: AppBar(backgroundColor: Colors.white, title: const Text('Driver account'), leading: widget.onBack == null ? null : BackButton(onPressed: busy ? () {} : widget.onBack)),
         body: SafeArea(
             child: Center(
                 child: SingleChildScrollView(
@@ -998,6 +1002,7 @@ class _LoginPageState extends State<LoginPage> {
                                   obscureText: true,
                                   decoration: decor(
                                       'Security PIN', Icons.lock_outline)),
+                              TextButton(onPressed: busy ? null : () async { final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => AccountRecovery(origin: apiUrl, role: 'driver', identifier: phone.text.trim()))); if (mounted && ok == true) { pin.clear(); toast(context, 'PIN reset. Sign in with your new PIN.'); } }, child: const Text('Forgot security PIN?')),
                               const SizedBox(height: 23),
                               FilledButton(
                                   style: filled(),
@@ -2306,17 +2311,14 @@ class _DriverHomeState extends State<DriverHome> {
     return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: false,
-        title: Row(children: [
-          Expanded(
-            child: Align(
+        title: Align(
               alignment: Alignment.centerLeft,
               child: Image.asset('assets/header_logo.png',
                   height: 46,
                   fit: BoxFit.contain,
                   filterQuality: FilterQuality.high),
             ),
-          ),
-          const SizedBox(width: 6),
+        actions: [
           if (marketplaceUiEnabled) IconButton(tooltip: 'Merchant pickups', onPressed: openMerchantPickups, icon: const Icon(Icons.storefront_outlined, color: navy)),
           Stack(children: [
             IconButton(
@@ -2340,7 +2342,7 @@ class _DriverHomeState extends State<DriverHome> {
               tooltip: 'Refresh',
               onPressed: _refreshing ? null : load,
               icon: _refreshing ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh_rounded, color: navy))
-        ]),
+        ],
       ),
       body: SafeArea(
           child: RefreshIndicator(

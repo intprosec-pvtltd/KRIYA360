@@ -205,6 +205,21 @@ def test_shopify_callback_replay_encryption_and_store_isolation(shop_config):
     with patch('app.shopify_marketplace.httpx.Client',side_effect=lambda **kw:original(transport=httpx.MockTransport(handler))):
         r=c.post('/api/integrations/shopify/stores/'+shop+'/sync',headers=m);assert r.status_code==200,r.text;assert r.json()['synced']==1
     assert c.get('/api/integrations/shopify/stores/'+shop+'/orders',headers=m).json()[0]['booking_eligible']
+    # An unexpected HTTP 401 refreshes once and retries the same page.
+    seen=[]
+    def refresh_handler(request):
+        seen.append(request.headers['X-Shopify-Access-Token'])
+        if len(seen)==1:return httpx.Response(401)
+        assert seen[-1]=='REFRESHED_ACCESS'
+        return httpx.Response(200,json={'data':{'orders':{'nodes':[], 'pageInfo':{'hasNextPage':False,'endCursor':None}}}})
+    with patch('app.shopify_marketplace.exchange',return_value={'access_token':'REFRESHED_ACCESS','refresh_token':'REFRESHED_REFRESH','expires_in':3600,'refresh_token_expires_in':7776000,'scope':'read_orders'}) as refresh:
+        with patch('app.shopify_marketplace.httpx.Client',side_effect=lambda **kw:original(transport=httpx.MockTransport(refresh_handler))):
+            r=c.post('/api/integrations/shopify/stores/'+shop+'/sync',headers=m);assert r.status_code==200,r.text
+        assert refresh.call_count==1 and len(seen)==2
+    # Shopify permission and throttling errors remain actionable and sanitized.
+    for code,status in [('ACCESS_DENIED',403),('THROTTLED',429)]:
+        with patch('app.shopify_marketplace.httpx.Client',side_effect=lambda **kw:original(transport=httpx.MockTransport(lambda request:httpx.Response(200,json={'errors':[{'message':'untrusted upstream detail','extensions':{'code':code}}]})))):
+            r=c.post('/api/integrations/shopify/stores/'+shop+'/sync',headers=m);assert r.status_code==status,r.text;assert 'untrusted upstream detail' not in r.text
     visibility(cfg)
     b=create_booking(cfg,m,booking_body(cfg,shopify_shop=shop,shopify_order_id='gid://shopify/Order/123'))
     assert b['shopify_order_id']=='gid://shopify/Order/123'
