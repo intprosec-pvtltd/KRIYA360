@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, Text, UniqueConstraint, select
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, Text, UniqueConstraint, select, func, delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from cryptography.fernet import Fernet, InvalidToken
@@ -63,6 +63,11 @@ class Order(core.Base):
     cancelled=Column(Boolean,nullable=False,default=False)
     updated_at=Column(DateTime(timezone=True),nullable=False)
 
+class OrderDetail(core.Base):
+    __tablename__='marketplace_shopify_order_details'
+    key=Column(String(64),ForeignKey('marketplace_shopify_orders.key'),primary_key=True)
+    payload=Column(Text,nullable=False,default='{}')
+
 class Webhook(core.Base):
     __tablename__='marketplace_shopify_webhooks'
     key=Column(String(64),primary_key=True)
@@ -70,6 +75,7 @@ class Webhook(core.Base):
 
 class Connect(BaseModel):
     shop:str=Field(min_length=3,max_length=160)
+    api_origin:str|None=Field(default=None,max_length=300)
 
 
 def digest(value):return hashlib.sha256(value.encode()).hexdigest()
@@ -96,6 +102,12 @@ def status(m=Depends(mp.approved)):
 @router.post('/connect')
 def connect(x:Connect,m=Depends(mp.approved),s:Session=Depends(core.db)):
     cid,sec,redirect,version,cipher=settings();shop=normalize_shop(x.shop)
+    if x.api_origin is not None:
+        try:
+            client=urlsplit(x.api_origin); callback=urlsplit(redirect)
+            valid=(client.scheme=='https' and not client.username and not client.password and not client.query and not client.fragment and client.path in ('','/') and client.hostname==callback.hostname and (client.port or 443)==(callback.port or 443))
+        except ValueError:valid=False
+        if not valid:core.err(409,'Shopify authorization requires the same public HTTPS backend as the configured callback.')
     mp.rate(s,'shop-connect:'+m.id,8,3600)
     existing=s.get(Store,shop)
     if existing and existing.merchant_id!=m.id:core.err(409,'Store is already linked. Contact management.')
@@ -192,7 +204,7 @@ def callback(request:Request,s:Session=Depends(core.db)):
 def store_view(st):return {'shop':st.shop,'state':st.state,'scope':st.scope,'connected_at':core.iso(st.connected_at),'synced_at':core.iso(st.synced_at)}
 @router.get('/stores')
 def stores(m=Depends(mp.approved),s:Session=Depends(core.db)):
-    return [store_view(st) for st in s.scalars(select(Store).where(Store.merchant_id==m.id).limit(100))]
+    return [{**store_view(st),'order_count':s.scalar(select(func.count()).select_from(Order).where(Order.shop==st.shop))} for st in s.scalars(select(Store).where(Store.merchant_id==m.id).limit(100))]
 
 def owned_store(s,m,shop,lock=False):
     q=select(Store).where(Store.shop==normalize_shop(shop),Store.merchant_id==m.id)
@@ -221,7 +233,8 @@ def token_for(st,cid,sec,cipher,s,force_refresh=False):
     # Commit the rotating refresh token before the next external request.
     token=cipher.decrypt(st.encrypted_token.encode()).decode();s.commit();return token
 
-QUERY='query KriyaOrders($after: String) { orders(first: 50, after: $after, sortKey: UPDATED_AT, reverse: true) { nodes { id name createdAt cancelledAt displayFulfillmentStatus } pageInfo { hasNextPage endCursor } } }'
+BASIC_QUERY='query KriyaOrders($after: String) { orders(first: 50, after: $after, sortKey: UPDATED_AT, reverse: true) { nodes { id name createdAt cancelledAt displayFulfillmentStatus } pageInfo { hasNextPage endCursor } } }'
+QUERY='query KriyaOrders($after: String) { orders(first: 50, after: $after, sortKey: UPDATED_AT, reverse: true) { nodes { id name createdAt cancelledAt displayFulfillmentStatus displayFinancialStatus totalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 10) { nodes { title quantity } pageInfo { hasNextPage } } } pageInfo { hasNextPage endCursor } } }'
 
 def put_order(s,shop,oid,name,created,fulfillment,cancelled):
     if not isinstance(oid,str) or not OID.fullmatch(oid):return
@@ -240,20 +253,31 @@ def sync_orders(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
     cid,sec,redirect,version,cipher=settings();mp.rate(s,'shop-sync:'+m.id,10,600)
     st=owned_store(s,m,shop,True);token=token_for(st,cid,sec,cipher,s);shop=st.shop
     # Bounded on-demand import: order identifiers/status only, no protected shipping PII.
-    cursor=None;count=0;pages=0;has_more=False;refreshed=False
+    cursor=None;count=0;pages=0;has_more=False;refreshed=False;query=QUERY;details_limited=False
     try:
         with httpx.Client(timeout=20,follow_redirects=False) as client:
             for _ in range(10):
-                response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':QUERY,'variables':{'after':cursor}})
+                response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':query,'variables':{'after':cursor}})
                 if response.status_code==401 and not refreshed:
                     # A token may be revoked or expire before its recorded deadline.
                     current=owned_store(s,m,shop,True)
                     token=token_for(current,cid,sec,cipher,s,force_refresh=True);refreshed=True
-                    response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':QUERY,'variables':{'after':cursor}})
+                    response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':query,'variables':{'after':cursor}})
                 if response.status_code==401:core.err(409,'Shopify authorization expired or revoked. Reconnect the store.')
                 if response.status_code==403:core.err(403,'Shopify order access denied. Check read_orders scope and app approval.')
                 if response.status_code==429:core.err(429,'Shopify rate limit reached. Retry shortly.')
                 response.raise_for_status();body=response.json()
+                if body.get('errors') and query==QUERY:
+                    initial_codes={str(e.get('extensions',{}).get('code','')) for e in body['errors'] if isinstance(e,dict)}
+                    if 'THROTTLED' not in initial_codes:
+                        # Do not let a newly requested optional field break established summary sync.
+                        # The baseline query must independently succeed, with the same authorized token.
+                        query=BASIC_QUERY;details_limited=True
+                        response=client.post(f'https://{shop}/admin/api/{version}/graphql.json',headers={'X-Shopify-Access-Token':token,'Content-Type':'application/json'},json={'query':query,'variables':{'after':cursor}})
+                        if response.status_code==401:core.err(409,'Shopify authorization expired or revoked. Reconnect the store.')
+                        if response.status_code==403:core.err(403,'Shopify order access denied. Check read_orders scope and app approval.')
+                        if response.status_code==429:core.err(429,'Shopify rate limit reached. Retry shortly.')
+                        response.raise_for_status();body=response.json()
                 if body.get('errors'):
                     codes={str(e.get('extensions',{}).get('code','')) for e in body['errors'] if isinstance(e,dict)}
                     if 'THROTTLED' in codes:core.err(429,'Shopify rate limit reached. Retry shortly.')
@@ -264,18 +288,28 @@ def sync_orders(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
                 if current.state!='connected':core.err(409,'Store disconnected during synchronization')
                 for order in nodes:
                     put_order(s,shop,order['id'],order['name'],order['createdAt'],order['displayFulfillmentStatus'],order.get('cancelledAt'));count+=1
+                    if OID.fullmatch(order['id']) and query==BASIC_QUERY:
+                        s.execute(delete(OrderDetail).where(OrderDetail.key==digest(shop+'|'+order['id'])))
+                    elif OID.fullmatch(order['id']):
+                        money=(order.get('totalPriceSet') or {}).get('shopMoney') or {}
+                        items=order.get('lineItems') or {}
+                        detail={'payment_status':order.get('displayFinancialStatus'),'total_amount':money.get('amount'),'currency':money.get('currencyCode'),'items':[{'title':str(i['title'])[:500],'quantity':int(i['quantity'])} for i in items.get('nodes',[])],'items_truncated':bool((items.get('pageInfo') or {}).get('hasNextPage'))}
+                        s.flush()
+                        key=digest(shop+'|'+order['id']);row=s.get(OrderDetail,key)
+                        if not row:row=OrderDetail(key=key);s.add(row)
+                        row.payload=json.dumps(detail)
                 current.synced_at=core.now();s.commit()
                 has_more=bool(page['hasNextPage']);cursor=page.get('endCursor')
                 if not has_more:break
                 if not cursor:core.err(502,'Shopify pagination failed')
     except (httpx.HTTPError,ValueError,KeyError,TypeError,AttributeError):s.rollback();core.err(502,'Shopify synchronization interrupted. Retry safely.')
-    return {'synced':count,'pages':pages,'more_orders_available':has_more,'mode':'read_only_order_summaries'}
+    return {'synced':count,'pages':pages,'more_orders_available':has_more,'mode':'read_only_order_summaries','details_limited':details_limited}
 
 @router.get('/stores/{shop}/orders')
 def orders(shop:str,m=Depends(mp.approved),s:Session=Depends(core.db)):
     st=owned_store(s,m,shop)
     if st.state!='connected':core.err(409,'Reconnect the store')
-    return [{'id':o.order_id,'shop':o.shop,'name':o.name,'created_at':o.created,'fulfillment_status':o.fulfillment,'cancelled':o.cancelled,'booking_eligible':not o.cancelled and o.fulfillment in ('UNFULFILLED','PARTIALLY_FULFILLED','UNSHIPPED')} for o in s.scalars(select(Order).where(Order.shop==st.shop).order_by(Order.created.desc()).limit(500))]
+    return [{'id':o.order_id,'shop':o.shop,'name':o.name,'created_at':o.created,'fulfillment_status':o.fulfillment,'cancelled':o.cancelled,'booking_eligible':not o.cancelled and o.fulfillment in ('UNFULFILLED','PARTIALLY_FULFILLED','UNSHIPPED'),**(json.loads(detail.payload) if (detail:=s.get(OrderDetail,o.key)) else {})} for o in s.scalars(select(Order).where(Order.shop==st.shop).order_by(Order.created.desc()).limit(500))]
 
 
 def validate_order_reference(s,m,shop,oid):
@@ -313,6 +347,7 @@ async def webhooks(request:Request,s:Session=Depends(core.db)):
         if not isinstance(body,dict):core.err(400,'Invalid webhook payload')
         oid=body.get('admin_graphql_api_id','');state=body.get('fulfillment_status') or 'UNFULFILLED'
         put_order(s,shop,oid,body.get('name'),body.get('created_at'),state,body.get('cancelled_at') or topic=='orders/cancelled')
+        if isinstance(oid,str) and OID.fullmatch(oid):s.execute(delete(OrderDetail).where(OrderDetail.key==digest(shop+'|'+oid)))
     else:core.err(400,'Unsupported webhook topic')
     s.add(Webhook(key=key,created_at=core.now()))
     try:s.commit()

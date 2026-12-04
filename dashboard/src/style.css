@@ -295,3 +295,16 @@ body:has(.sos-portal-backdrop) .sos-compact-toast{display:none!important}
 .merchant-review-modal .merchant-review-error{color:#b91c1c;margin:12px 0 0;}
 .merchant-notice{padding:12px;color:#166534;}
 @media(max-width:480px){.merchant-review-modal{padding:18px!important}.merchant-review-modal .modal-footer>*{flex:1;justify-content:center;}}
+
+/* Keep Google map containers in the same stacking and sizing rules as Leaflet. */
+.destination-map .kriya-google-map,.evidence-map .kriya-google-map{border-radius:12px;z-index:1}
+.gps-mini-map .kriya-google-map{z-index:0!important}.gps-thumb-caption{display:flex;align-items:center;gap:4px;color:#305a88;font-size:10px;font-weight:800;padding:1px 3px}.gps-thumb-caption svg{color:#f47b24}.gps-zoom-hint{margin-left:auto;color:#8797a9;font-size:9px}
+.gps-evidence-details svg{color:#f47b24}.gps-evidence-large{height:min(55vh,430px);min-height:260px;border-radius:12px;overflow:hidden;background:#e6eef6}.gps-evidence-large .kriya-google-map{z-index:1}
+.next-sos-map .kriya-google-map{height:100%!important;width:100%!important}
+.next-sos-map .kriya-google-map{position:relative;z-index:0!important;height:380px!important;width:100%!important}
+.shell:has(.next-sos-dialog) .main-inner .kriya-google-map{visibility:hidden!important}
+@media(max-width:600px){.sos-command{right:8px;top:65px;width:calc(100vw - 16px);max-height:73dvh}.next-sos-map,.next-sos-map .kriya-google-map{height:310px!important}}
+.sos-portal-backdrop .next-sos-map .kriya-google-map{height:390px!important;width:100%!important;visibility:visible!important;position:relative!important;z-index:0!important}
+body:has(.sos-portal-backdrop) .shell .kriya-google-map{visibility:hidden!important}
+@media(max-width:600px){.sos-portal-backdrop{padding:8px!important}.sos-portal-backdrop .next-sos-map,.sos-portal-backdrop .next-sos-map .kriya-google-map{height:320px!important;min-height:320px!important}}
+.kriya-google-map{isolation:isolate;overflow:hidden;border-radius:inherit}.kriya-google-map .next-map-mode{z-index:5}

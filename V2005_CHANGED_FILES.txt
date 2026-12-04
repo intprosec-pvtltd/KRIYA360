@@ -1,0 +1,15 @@
+backend/app/marketplace.py
+backend/app/shopify_marketplace.py
+dashboard/src/MerchantWorkspace.jsx
+dashboard/src/main.jsx
+driver_app/assets/loading_logo.png
+driver_app/assets/signin_logo.png
+driver_app/lib/main.dart
+driver_app/lib/marketplace.dart
+driver_app/pubspec.yaml
+backend/tests/test_v2005.py
+dashboard/src/ConfirmDialog.jsx
+driver_app/test/role_persistence_test.dart
+KRIYA360_V2005_RELEASE_NOTES.md
+V2005_CHANGED_FILES.txt
+V2005_FILE_MANIFEST.sha256

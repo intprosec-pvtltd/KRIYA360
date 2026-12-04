@@ -1,7 +1,7 @@
 name: kriya360_driver
 description: KRIYA360 Logistics Driver Application
 publish_to: none
-version: 0.1.0+1
+version: 0.1.0+2007
 environment:
   sdk: '>=3.5.0 <4.0.0'
 dependencies:

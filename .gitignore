@@ -59,3 +59,5 @@ android/key.properties
 
 # Temporary merge reports
 GPS_Merge_Comparison/
+
+**/maps.local.properties

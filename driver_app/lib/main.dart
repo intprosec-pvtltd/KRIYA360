@@ -306,6 +306,28 @@ class _KriyaAppState extends State<KriyaApp> {
   bool loading = true;
   bool pending = false;
   bool _driverSelected = false;
+  bool _merchantSelected = false;
+  Future<void> selectRole(String? role) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (role != 'driver' && role != 'merchant') return;
+    await prefs.setString('kriya_account_role', role!);
+    await prefs.setBool('kriya_role_confirmed_v2006', true);
+    if (mounted) setState(() { _driverSelected = role == 'driver'; _merchantSelected = role == 'merchant'; });
+  }
+  Future<void> _completeRoleSetup(String role) async {
+    await selectRole(role);
+    if (mounted) await restore();
+  }
+  Future<void> _switchRole(String role) async {
+    final ctx = kriyaNavigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    final confirmed = await showDialog<bool>(context: ctx, builder: (dialogContext) => AlertDialog(
+      title: const Text('Switch account type?'),
+      content: Text('Continue using KRIYA360 as a $role?'),
+      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Confirm and continue'))],
+    ));
+    if (confirmed == true && mounted) await _completeRoleSetup(role);
+  }
   String? restoreError;
   @override
   void initState() {
@@ -315,6 +337,17 @@ class _KriyaAppState extends State<KriyaApp> {
 
   Future<void> restore() async {
     if (mounted) setState(() { loading = true; restoreError = null; });
+    final prefs = await SharedPreferences.getInstance();
+    final role = prefs.getString('kriya_account_role');
+    if (prefs.getBool('kriya_role_confirmed_v2006') != true ||
+        (role != 'driver' && role != 'merchant')) {
+      api.token = null;
+      if (mounted) setState(() { token = null; user = null; pending = false; _driverSelected = false; _merchantSelected = false; loading = false; });
+      return;
+    }
+    _driverSelected = role == 'driver';
+    _merchantSelected = role == 'merchant' && marketplaceUiEnabled;
+    if (_merchantSelected) { if (mounted) setState(() => loading = false); return; }
     final t = await secure.read(key: 'token');
     if (t != null) {
       api.token = t;
@@ -322,6 +355,8 @@ class _KriyaAppState extends State<KriyaApp> {
         final data = Map<String, dynamic>.from(await api.call('/me'));
         user = data;
         token = t;
+        _driverSelected = true;
+        await prefs.setString('kriya_account_role', 'driver');
         pending =
             data['role'] == 'driver' && data['license_status'] != 'approved';
         lang = data['language'] ?? 'en';
@@ -332,6 +367,8 @@ class _KriyaAppState extends State<KriyaApp> {
               Map<String, dynamic>.from(await api.call('/onboarding/status'));
           user = data;
           token = t;
+          _driverSelected = true;
+          await prefs.setString('kriya_account_role','driver');
           pending = true;
           lang = data['language'] ?? 'en';
         } catch (failure) {
@@ -399,6 +436,7 @@ class _KriyaAppState extends State<KriyaApp> {
     pending = x['enrollment_only'] == true ||
         x['user']['license_status'] != 'approved';
     await secure.write(key: 'token', value: api.token);
+    await selectRole('driver');
     setState(() {
       token = api.token;
       user = Map<String, dynamic>.from(x['user']);
@@ -436,13 +474,17 @@ class _KriyaAppState extends State<KriyaApp> {
 
   Future<void> logout() async {
     await DriverNotifications.clearReminders();
+    try { await api.call('/marketplace/driver/logout', method:'POST').timeout(const Duration(seconds:5)); } catch (_) { /* GPS freshness still expires when offline. */ }
     await secure.delete(key: 'token');
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('kriya_account_role', 'driver');
     api.token = null;
+    if (!mounted) return;
     setState(() {
       token = null;
       user = null;
       pending = false;
-      _driverSelected = false;
+      _driverSelected = true;
     });
   }
 
@@ -470,6 +512,7 @@ class _KriyaAppState extends State<KriyaApp> {
             scaffoldBackgroundColor: bg,
             colorScheme: ColorScheme.fromSeed(seedColor: navy),
             fontFamily: 'Roboto',
+            progressIndicatorTheme: const ProgressIndicatorThemeData(color: orange, linearTrackColor: Color(0xffE1E7EF)),
             appBarTheme:
                 const AppBarTheme(backgroundColor: bg, foregroundColor: navy)),
         home: loading
@@ -477,7 +520,7 @@ class _KriyaAppState extends State<KriyaApp> {
             : restoreError != null
                 ? Scaffold(body: Center(child: Padding(padding: const EdgeInsets.all(24), child: Column(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.cloud_off, size: 48, color: navy), const SizedBox(height: 16), Text(restoreError!, textAlign: TextAlign.center), const SizedBox(height: 16), FilledButton(onPressed: restore, child: const Text('Retry connection'))]))))
                 : token == null
-                ? (_driverSelected ? LoginPage(onLogin: login, onBack: () => setState(() => _driverSelected = false)) : RoleGateway(apiOrigin: apiUrl, onDriver: () => setState(() => _driverSelected = true)))
+                ? (_merchantSelected ? MerchantScreen(apiOrigin: apiUrl, onSwitch: () => _switchRole('driver')) : _driverSelected ? LoginPage(onLogin: login, onBack: marketplaceUiEnabled ? () => _switchRole('merchant') : null) : RoleGateway(apiOrigin: apiUrl, onDriver: () => _completeRoleSetup('driver'), onMerchant: () => _completeRoleSetup('merchant')))
                 : pending
                     ? PendingDriverPage(
                         user: user!,
@@ -959,8 +1002,8 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-        backgroundColor: Colors.white,
-        appBar: AppBar(backgroundColor: Colors.white, title: const Text('Driver account'), leading: widget.onBack == null ? null : BackButton(onPressed: busy ? () {} : widget.onBack)),
+        backgroundColor: bg,
+        appBar: AppBar(backgroundColor: bg, title: const Text('Driver account'), automaticallyImplyLeading: false),
         body: SafeArea(
             child: Center(
                 child: SingleChildScrollView(
@@ -972,7 +1015,7 @@ class _LoginPageState extends State<LoginPage> {
                             children: [
                               Container(
                                   decoration: BoxDecoration(
-                                      color: Colors.white,
+                                      color: Colors.transparent,
                                       borderRadius: BorderRadius.circular(20)),
                                   padding: const EdgeInsets.symmetric(
                                       vertical: 12, horizontal: 4),
@@ -1002,7 +1045,7 @@ class _LoginPageState extends State<LoginPage> {
                                   obscureText: true,
                                   decoration: decor(
                                       'Security PIN', Icons.lock_outline)),
-                              TextButton(onPressed: busy ? null : () async { final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => AccountRecovery(origin: apiUrl, role: 'driver', identifier: phone.text.trim()))); if (mounted && ok == true) { pin.clear(); toast(context, 'PIN reset. Sign in with your new PIN.'); } }, child: const Text('Forgot security PIN?')),
+                              TextButton(onPressed: busy ? null : () async { final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => AccountRecovery(origin: apiUrl, role: 'driver', identifier: phone.text.trim()))); if (context.mounted && ok == true) { pin.clear(); toast(context, 'PIN reset. Sign in with your new PIN.'); } }, child: const Text('Forgot security PIN?')),
                               const SizedBox(height: 23),
                               FilledButton(
                                   style: filled(),
@@ -1037,7 +1080,7 @@ class _LoginPageState extends State<LoginPage> {
                                   style: TextStyle(
                                       color: Colors.blueGrey, fontSize: 12)),
                               const SizedBox(height: 38),
-                              if (widget.onBack != null) TextButton(onPressed: busy ? null : widget.onBack, child: const Text('Choose another account type')),
+                              if (widget.onBack != null) TextButton(onPressed: busy ? null : widget.onBack, child: const Text('Use a merchant account instead')),
                               const BrandCompanyFooter(logoHeight: 42),
                               const SizedBox(height: 12)
                             ]))))));
@@ -1152,13 +1195,13 @@ class _DriverHomeState extends State<DriverHome> {
   Future<void> restoreSeen() async {
     final prefs = await SharedPreferences.getInstance();
     seenNotifications =
-        (prefs.getStringList('read_notifications') ?? []).toSet();
+        (prefs.getStringList('read_notifications_${widget.user['id']}') ?? []).toSet();
   }
 
   Future<void> markNotificationsRead() async {
     final prefs = await SharedPreferences.getInstance();
     seenNotifications.addAll(notifications.map((n) => '${n['id']}'));
-    await prefs.setStringList('read_notifications', seenNotifications.toList());
+    await prefs.setStringList('read_notifications_${widget.user['id']}', seenNotifications.toList());
     if (mounted) setState(() {});
   }
 
@@ -1166,7 +1209,7 @@ class _DriverHomeState extends State<DriverHome> {
     if (!mounted || !marketplaceUiEnabled || _merchantPageOpen) return;
     _merchantPageOpen = true;
     try {
-      await Navigator.of(context).push(MaterialPageRoute(builder: (_) => DriverMarketplace(api: (path, method, body) async {
+      await Navigator.of(context).push(MaterialPageRoute(builder: (_) => DriverMarketplace(onRefreshGps: trackingOnShift ? refreshGpsHeartbeat : null, api: (path, method, body) async {
         try { return await api.call(path, method: method, json: body); } on ApiFailure catch (e) { throw MarketFailure(friendlyError(e), e.status); }
       })));
     } finally { _merchantPageOpen = false; }
@@ -1326,6 +1369,33 @@ class _DriverHomeState extends State<DriverHome> {
     await markNotificationsRead();
   }
 
+  Map<String, dynamic>? _merchantVisibility;
+
+  Future<void> _enableMerchantDiscovery() async {
+    if (!mounted || busy || !trackingOnShift) return;
+    final accepted = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Become available to merchants?'),
+      content: const Text('Verified nearby merchants may see your name, vehicle and approximate location while you are on shift, idle and reporting fresh GPS. Your phone number stays private unless you separately allow sharing.'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Enable availability'))],
+    ));
+    if (!mounted || accepted != true || !trackingOnShift) return;
+    setState(() => busy = true);
+    try {
+      await api.call('/marketplace/driver/visibility', method: 'PUT', json: {'enabled': true, 'share_phone': false});
+      await refreshGpsHeartbeat();
+      await _loadMerchantVisibility();
+    } catch (e) { if (mounted) toast(context, friendlyError(e)); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+
+  Future<void> _loadMerchantVisibility() async {
+    if (!marketplaceUiEnabled || !mounted) return;
+    try {
+      final result = await api.call('/marketplace/driver/visibility');
+      if (mounted) setState(() => _merchantVisibility = Map<String, dynamic>.from(result));
+    } catch (_) { if (mounted) setState(() => _merchantVisibility = null); }
+  }
+
   Future<void> load() async {
     if (_refreshing || !mounted) return;
     setState(() => _refreshing = true);
@@ -1347,6 +1417,7 @@ class _DriverHomeState extends State<DriverHome> {
         await widget.onUser(Map<String, dynamic>.from(result[2]));
         if (!mounted) return;
         trackingOnShift = result[2]['on_shift'] == true;
+        await _loadMerchantVisibility();
         if (result[2]['on_shift'] == true && gpsSub == null) {
           await startGps();
           await syncPendingGps();
@@ -1469,7 +1540,7 @@ class _DriverHomeState extends State<DriverHome> {
               () => gpsSyncStatus = 'GPS interrupted: reconnecting');
         }
       }, cancelOnError: true);
-      gpsHeartbeat ??= Timer.periodic(const Duration(seconds: 25), (_) {
+      gpsHeartbeat ??= Timer.periodic(const Duration(seconds: 15), (_) {
         if (mounted && trackingOnShift) refreshGpsHeartbeat();
       });
       // Do not depend solely on movement events: stationary drivers must remain online.
@@ -1496,6 +1567,7 @@ class _DriverHomeState extends State<DriverHome> {
         await flushGps();
       });
       await _gpsOperations;
+      await _loadMerchantVisibility();
     } catch (e) {
       if (mounted) {
         setState(() => gpsSyncStatus = 'Location refresh failed: ${friendlyError(e)}');
@@ -1514,7 +1586,7 @@ class _DriverHomeState extends State<DriverHome> {
 
   Future<void> queueGps(Position p) async {
     final prefs = await SharedPreferences.getInstance();
-    final old = prefs.getStringList('pending_gps') ?? <String>[];
+    final old = prefs.getStringList('pending_gps_${widget.user['id']}') ?? <String>[];
     final sampleId =
         '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32)}';
     old.add(jsonEncode({
@@ -1527,7 +1599,7 @@ class _DriverHomeState extends State<DriverHome> {
       'captured_at': p.timestamp.toUtc().toIso8601String()
     }));
     await prefs.setStringList(
-        'pending_gps', old.length > 500 ? old.sublist(old.length - 500) : old);
+        'pending_gps_${widget.user['id']}', old.length > 500 ? old.sublist(old.length - 500) : old);
     if (mounted) setState(() => gpsSyncStatus = 'Location captured; syncing');
   }
 
@@ -1538,18 +1610,19 @@ class _DriverHomeState extends State<DriverHome> {
   }
 
   Future<void> flushGps() async {
-    if (!trackingOnShift) return;
+    if (!mounted || !trackingOnShift) return;
     final prefs = await SharedPreferences.getInstance();
-    final old = prefs.getStringList('pending_gps') ?? <String>[];
+    final old = prefs.getStringList('pending_gps_${widget.user['id']}') ?? <String>[];
     if (old.isEmpty) return;
     final remaining = List<String>.from(old);
     // Send in capture order and persist after each success so a restart never loses the queue.
     for (final entry in old) {
+      if (!mounted || !trackingOnShift) return;
       try {
         final response = await api.call('/gps',
             method: 'POST', json: Map<String, dynamic>.from(jsonDecode(entry)));
         remaining.removeAt(0);
-        await prefs.setStringList('pending_gps', remaining);
+        await prefs.setStringList('pending_gps_${widget.user['id']}', remaining);
         lastGpsUploaded = DateTime.now();
         if (mounted) {
           setState(() => gpsSyncStatus = response is Map &&
@@ -1564,7 +1637,7 @@ class _DriverHomeState extends State<DriverHome> {
         if (msg.contains('GPS sample belongs to a previous shift') ||
             msg.contains('GPS capture time outside accepted range')) {
           remaining.removeAt(0);
-          await prefs.setStringList('pending_gps', remaining);
+          await prefs.setStringList('pending_gps_${widget.user['id']}', remaining);
           continue;
         }
         if (mounted) {
@@ -1748,8 +1821,8 @@ class _DriverHomeState extends State<DriverHome> {
       mapType:gmaps.MapType.normal,
       myLocationButtonEnabled:false,
       markers:{
-        gmaps.Marker(markerId:const gmaps.MarkerId('origin'),position:path.first),
-        gmaps.Marker(markerId:const gmaps.MarkerId('destination'),position:path.last),
+        gmaps.Marker(markerId:const gmaps.MarkerId('origin'),position:path.first,infoWindow:const gmaps.InfoWindow(title:'Driver location')),
+        if(path.length>1) gmaps.Marker(markerId:const gmaps.MarkerId('destination'),position:path.last,infoWindow:const gmaps.InfoWindow(title:'Delivery destination')),
       },
       polylines:path.length>1?{
         gmaps.Polyline(polylineId:const gmaps.PolylineId('route'),points:path,color:orange,width:5),
@@ -1765,7 +1838,10 @@ class _DriverHomeState extends State<DriverHome> {
           if(p.longitude>east)east=p.longitude;
         }
         final bounds=gmaps.LatLngBounds(southwest:gmaps.LatLng(south,west),northeast:gmaps.LatLng(north,east));
-        Future.delayed(const Duration(milliseconds:350),(){controller.animateCamera(gmaps.CameraUpdate.newLatLngBounds(bounds,48));});
+        Future.delayed(const Duration(milliseconds:350),() async {
+          if (!mounted) return;
+          try { await controller.animateCamera(gmaps.CameraUpdate.newLatLngBounds(bounds,48)); } catch (_) { /* Map may have been closed. */ }
+        });
       },
     );
   }
@@ -2384,6 +2460,7 @@ class _DriverHomeState extends State<DriverHome> {
                     ]),
                     const SizedBox(height: 18),
                     modernShift(u),
+                    if (marketplaceUiEnabled) Card(child: ListTile(leading: const Icon(Icons.storefront_outlined,color:navy),title: const Text('Merchant pickup availability'),subtitle: Text(!trackingOnShift ? 'Start your shift before becoming available.' : _merchantVisibility == null ? 'Checking availability · tap to refresh' : _merchantVisibility?['eligible_now'] == true ? 'Available to nearby merchants' : _merchantVisibility?['enabled'] != true ? 'Tap to enable merchant discovery' : (_merchantVisibility?['reasons'] as List? ?? ['Checking availability…']).join('\n')),trailing:trackingOnShift&&_merchantVisibility!=null&&_merchantVisibility?['enabled']!=true?TextButton(onPressed:busy?null:_enableMerchantDiscovery,child:const Text('Enable')):const Icon(Icons.chevron_right),onTap:openMerchantPickups)),
                     const SizedBox(height: 22),
                     responsiveSection(
                         tr('active'), Icons.local_shipping_outlined),
@@ -2603,7 +2680,7 @@ class _DriverHomeState extends State<DriverHome> {
                                       }),
                                   const SizedBox(height: 12),
                                   OutlinedButton.icon(
-                                      onPressed: widget.onLogout,
+                                      onPressed: () async { if(busy)return;setState(()=>busy=true);trackingOnShift=false;poll?.cancel();gpsHeartbeat?.cancel();await gpsSub?.cancel();await _gpsOperations.catchError((Object _){});if(mounted)await widget.onLogout(); },
                                       icon: const Icon(Icons.logout),
                                       label: Text(tr('signOut')))
                                 ])),

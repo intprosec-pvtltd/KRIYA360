@@ -201,10 +201,11 @@ def test_shopify_callback_replay_encryption_and_store_isolation(shop_config):
     def handler(request):
         assert request.url.host==shop and request.headers['X-Shopify-Access-Token']=='TEST_ACCESS_DO_NOT_LEAK'
         assert 'shippingAddress' not in json.loads(request.content)['query']
-        return httpx.Response(200,json={'data':{'orders':{'nodes':[{'id':'gid://shopify/Order/123','name':'#123','createdAt':'2026-11-20T00:00:00Z','displayFulfillmentStatus':'UNFULFILLED','cancelledAt':None}], 'pageInfo':{'hasNextPage':False,'endCursor':None}}}})
+        return httpx.Response(200,json={'data':{'orders':{'nodes':[{'id':'gid://shopify/Order/123','name':'#123','createdAt':'2026-11-20T00:00:00Z','displayFulfillmentStatus':'UNFULFILLED','cancelledAt':None,'displayFinancialStatus':'PAID','totalPriceSet':{'shopMoney':{'amount':'249.00','currencyCode':'INR'}},'lineItems':{'nodes':[{'title':'Test product','quantity':2}],'pageInfo':{'hasNextPage':False}}}], 'pageInfo':{'hasNextPage':False,'endCursor':None}}}})
     with patch('app.shopify_marketplace.httpx.Client',side_effect=lambda **kw:original(transport=httpx.MockTransport(handler))):
         r=c.post('/api/integrations/shopify/stores/'+shop+'/sync',headers=m);assert r.status_code==200,r.text;assert r.json()['synced']==1
-    assert c.get('/api/integrations/shopify/stores/'+shop+'/orders',headers=m).json()[0]['booking_eligible']
+    details=c.get('/api/integrations/shopify/stores/'+shop+'/orders',headers=m).json()[0]
+    assert details['booking_eligible'] and details['payment_status']=='PAID' and details['total_amount']=='249.00' and details['currency']=='INR' and details['items']==[{'title':'Test product','quantity':2}]
     # An unexpected HTTP 401 refreshes once and retries the same page.
     seen=[]
     def refresh_handler(request):

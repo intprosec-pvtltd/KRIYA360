@@ -1,0 +1,9 @@
+MODIFIED backend/app/marketplace.py
+MODIFIED driver_app/lib/main.dart
+MODIFIED driver_app/lib/marketplace.dart
+MODIFIED driver_app/pubspec.yaml
+MODIFIED driver_app/test/role_persistence_test.dart
+ADDED backend/tests/test_v2006.py
+ADDED KRIYA360_V2006_RELEASE_NOTES.md
+ADDED V2006_CHANGED_FILES.txt
+ADDED V2006_FILE_MANIFEST.sha256

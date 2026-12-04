@@ -182,6 +182,8 @@ class BookingRequest(BaseModel):
     weight_kg:float=Field(default=0,ge=0,le=10000,allow_inf_nan=False)
     instructions:str=Field(default='',max_length=500)
     radius_km:float=Field(default=5,ge=1,le=20,allow_inf_nan=False)
+    vehicle:str=Field(default='',max_length=80)
+    favorites_only:bool=False
     shopify_order_id:Optional[str]=Field(default=None,max_length=160)
     shopify_shop:Optional[str]=Field(default=None,max_length=160)
 
@@ -211,7 +213,7 @@ def require_merchant(authorization:Optional[str]=Header(None),s:Session=Depends(
         if payload.get('role')!='merchant':raise ValueError()
     except (jwt.PyJWTError,ValueError,KeyError):core.err(401,'Merchant session expired. Sign in again.')
     m=s.get(Merchant,payload['sub'])
-    if not m or payload['sv']!=m.session_version or m.state=='suspended':core.err(401,'Merchant account unavailable')
+    if not m or payload['sv']!=m.session_version or m.state in ('suspended','deleted'):core.err(401,'Merchant account unavailable')
     return m
 
 def approved(m=Depends(require_merchant)):
@@ -238,7 +240,7 @@ def login(x:MerchantLogin,request:Request,s:Session=Depends(core.db),_=Depends(f
     rate(s,'login-ip:'+str(request.client.host if request.client else 'unknown'),120,900)
     email=core.normalized_email(x.email);rate(s,'login:'+email,8,900)
     m=s.scalar(select(Merchant).where(Merchant.email==email))
-    if not m or not core.check_pin(x.password,m.password_hash) or m.state=='suspended':core.err(401,'Invalid credentials or unavailable account')
+    if not m or not core.check_pin(x.password,m.password_hash) or m.state in ('suspended','deleted'):core.err(401,'Invalid credentials or unavailable account')
     return {'merchant':merchant_view(m),'access_token':merchant_token(m)}
 
 @router.get('/me')
@@ -252,12 +254,12 @@ def logout(m=Depends(require_merchant),s:Session=Depends(core.db)):
 
 @router.get('/admin/merchants')
 def admin_merchants(s:Session=Depends(core.db),_=Depends(core.manager),_f=Depends(feature)):
-    return [merchant_view(m) for m in s.scalars(select(Merchant).order_by(Merchant.created_at.desc()).limit(500))]
+    return [merchant_view(m) for m in s.scalars(select(Merchant).where(Merchant.state!='deleted').order_by(Merchant.created_at.desc()).limit(500))]
 
 @router.patch('/admin/merchants/{mid}')
 def review(mid:str,x:Review,s:Session=Depends(core.db),u=Depends(core.manager),_f=Depends(feature)):
     m=s.scalar(select(Merchant).where(Merchant.id==mid).with_for_update())
-    if not m:core.err(404,'Merchant not found')
+    if not m or m.state=='deleted':core.err(404,'Merchant not found')
     # Do not abandon in-transit packages. Resolve them first.
     if x.state!='approved' and s.scalar(select(Booking.id).where(Booking.merchant_id==mid,Booking.state.in_(['accepted','arrived','collected'])).limit(1)):
         active=[b for b in s.scalars(select(Booking).where(Booking.merchant_id==mid,Booking.state.in_(['accepted','arrived','collected']))) if booking_state(s,b)!='completed']
@@ -272,17 +274,27 @@ def on_shift(u):return bool(u.shift_start and (not u.shift_end or core.naive(u.s
 def pickup_reserved(s,driver_id):
     return bool(s.scalar(select(Booking.id).where(Booking.driver_id==driver_id,Booking.state.in_(['accepted','arrived'])).limit(1)))
 
+def valid_discovery_pin(u):
+    return bool(u.lat is not None and u.lng is not None and math.isfinite(u.lat) and math.isfinite(u.lng) and -90 <= u.lat <= 90 and -180 <= u.lng <= 180)
+
 def driver_eligible(s,u):
     if not u or u.role!='driver' or not u.active or not u.approved or not u.license_verified or not on_shift(u):return False
     opt=s.get(DriverDiscovery,u.id)
     if not opt or not opt.enabled or core.gps_freshness(u,core.now())[1]!='fresh':return False
-    if u.lat is None or u.lng is None or not math.isfinite(u.lat) or not math.isfinite(u.lng):return False
+    if not valid_discovery_pin(u):return False
     return not core.delivery_queue_state(s,u.id) and not pickup_reserved(s,u.id)
 
 @router.get('/driver/visibility')
 def visibility(u=Depends(core.driver),s:Session=Depends(core.db),_f=Depends(feature)):
     opt=s.get(DriverDiscovery,u.id)
-    return {'enabled':bool(opt and opt.enabled),'share_phone':bool(opt and opt.share_phone),'eligible_now':driver_eligible(s,u)}
+    reasons=[]
+    if not u.active or not u.approved or not u.license_verified:reasons.append('Account or licence verification required.')
+    if not on_shift(u):reasons.append('Start your shift to receive pickups.')
+    if not opt or not opt.enabled:reasons.append('Enable availability to merchants.')
+    gps_age,gps_status=core.gps_freshness(u,core.now())
+    if gps_status!='fresh' or not valid_discovery_pin(u):reasons.append('Waiting for a recent valid GPS update. Enable location and keep the driver app open.')
+    if core.delivery_queue_state(s,u.id) or pickup_reserved(s,u.id):reasons.append('Finish your current assignment or pickup.')
+    return {'enabled':bool(opt and opt.enabled),'share_phone':bool(opt and opt.share_phone),'eligible_now':driver_eligible(s,u),'reasons':reasons,'gps_age_seconds':gps_age,'gps_status':gps_status,'on_shift':on_shift(u),'location_valid':valid_discovery_pin(u)}
 
 @router.put('/driver/visibility')
 def set_visibility(x:Visibility,u=Depends(core.driver),s:Session=Depends(core.db),_f=Depends(feature)):
@@ -293,10 +305,16 @@ def set_visibility(x:Visibility,u=Depends(core.driver),s:Session=Depends(core.db
     audit(s,u.id,'discovery_changed',u.id);s.commit()
     return visibility(u,s,None)
 
-def nearby_rows(s,m,radius):
+def vehicle_matches(actual,requested):
+    return not requested.strip() or (actual or '').strip().casefold()==requested.strip().casefold()
+
+def nearby_rows(s,m,radius,vehicle='',favorites_only=False,driver_id=None):
     # Latitude bounding box avoids reading all drivers; exact range evaluated server-side.
     delta=radius/110.5
-    q=select(core.User).join(DriverDiscovery,DriverDiscovery.driver_id==core.User.id).where(DriverDiscovery.enabled.is_(True),core.User.role=='driver',core.User.active.is_(True),core.User.approved.is_(True),core.User.license_verified.is_(True),core.User.lat.between(m.lat-delta,m.lat+delta)).limit(1000)
+    q=select(core.User).join(DriverDiscovery,DriverDiscovery.driver_id==core.User.id).where(DriverDiscovery.enabled.is_(True),core.User.role=='driver',core.User.active.is_(True),core.User.approved.is_(True),core.User.license_verified.is_(True),core.User.lat.between(m.lat-delta,m.lat+delta))
+    if driver_id:q=q.where(core.User.id==driver_id)
+    if vehicle.strip():q=q.where(func.lower(func.trim(core.User.vehicle))==vehicle.strip().lower())
+    if favorites_only:q=q.where(core.User.id.in_(select(Favorite.driver_id).where(Favorite.merchant_id==m.id)))
     rows=[]
     for u in s.scalars(q):
         if not driver_eligible(s,u):continue
@@ -311,7 +329,7 @@ def nearby(radius_km:float=5,vehicle:str='',favorites_only:bool=False,m=Depends(
     if not math.isfinite(radius_km) or not 1<=radius_km<=20:core.err(422,'Search radius must be 1–20 km')
     rate(s,'nearby:'+m.id,30)
     saved=set(s.scalars(select(Favorite.driver_id).where(Favorite.merchant_id==m.id)))
-    return [{'id':u.id,'name':u.name,'vehicle':u.vehicle,'verified':True,'distance_km':round(d*2)/2,'approx_lat':round(u.lat,2),'approx_lng':round(u.lng,2),'contact_available':opt.share_phone,'favorite':u.id in saved,**driver_reputation(s,u.id)} for d,u,opt in nearby_rows(s,m,radius_km) if (not vehicle or (u.vehicle or '').casefold()==vehicle.casefold()) and (not favorites_only or u.id in saved)]
+    return [{'id':u.id,'name':u.name,'vehicle':u.vehicle,'verified':True,'distance_km':round(d*2)/2,'approx_lat':round(u.lat,2),'approx_lng':round(u.lng,2),'contact_available':opt.share_phone,'favorite':u.id in saved,**driver_reputation(s,u.id)} for d,u,opt in nearby_rows(s,m,radius_km,vehicle,favorites_only)]
 
 @router.get('/drivers/{did}/contact')
 def contact(did:str,m=Depends(approved),s:Session=Depends(core.db)):
@@ -357,18 +375,24 @@ def create_booking(x:BookingRequest,m=Depends(approved),s:Session=Depends(core.d
     # Return the same booking after a timeout/retry, rather than making another request.
     old=s.scalar(select(Booking).where(Booking.merchant_id==m.id,Booking.request_key==x.request_key))
     if old:return booking_view(s,old,'merchant')
-    m=s.scalar(select(Merchant).where(Merchant.id==m.id).with_for_update().execution_options(populate_existing=True))
     if m.state!='approved':core.err(403,'Merchant approval required')
     if x.due_at.tzinfo is None or not core.now()<x.due_at<core.now()+timedelta(days=7):core.err(422,'Use a future delivery deadline within seven days')
     core.recipient_phone(x.customer_phone)
     if not x.title.strip() or not x.delivery_address.strip() or not x.customer_name.strip():core.err(422,'Complete all delivery details')
     if x.shopify_order_id or x.shopify_shop:
+        from .shopify_marketplace import owned_store
+        if x.shopify_shop:owned_store(s,m,x.shopify_shop)
+    choices=nearby_rows(s,m,x.radius_km,x.vehicle,x.favorites_only,x.driver_id)
+    if not choices:core.err(409,'No eligible nearby driver. Refresh or widen your search.')
+    d=s.scalar(select(core.User).where(core.User.id==choices[0][1].id).with_for_update().execution_options(populate_existing=True))
+    m=s.scalar(select(Merchant).where(Merchant.id==m.id).with_for_update().execution_options(populate_existing=True))
+    if not m or m.state!='approved':core.err(403,'Merchant approval required')
+    old=s.scalar(select(Booking).where(Booking.merchant_id==m.id,Booking.request_key==x.request_key))
+    if old:return booking_view(s,old,'merchant')
+    if not driver_eligible(s,d) or core.haversine(m.lat,m.lng,d.lat,d.lng)>x.radius_km or not vehicle_matches(d.vehicle,x.vehicle) or (x.favorites_only and not s.get(Favorite,(m.id,d.id))):core.err(409,'Driver availability changed. Refresh and retry.')
+    if x.shopify_order_id or x.shopify_shop:
         from .shopify_marketplace import validate_order_reference
         validate_order_reference(s,m,x.shopify_shop,x.shopify_order_id)
-    choices=nearby_rows(s,m,x.radius_km)
-    if x.driver_id:choices=[z for z in choices if z[1].id==x.driver_id]
-    if not choices:core.err(409,'No eligible nearby driver. Refresh or widen your search.')
-    d=choices[0][1]
     pending=s.scalar(select(func.count()).select_from(Booking).where(Booking.merchant_id==m.id,Booking.state=='requested',Booking.expires_at>core.now()))
     if pending>=10:core.err(429,'Too many pending pickup requests')
     b=Booking(id=str(uuid.uuid4()),merchant_id=m.id,driver_id=d.id,request_key=x.request_key,title=x.title.strip(),pickup_address=m.pickup_address,pickup_lat=m.lat,pickup_lng=m.lng,delivery_address=x.delivery_address.strip(),delivery_lat=x.delivery_lat,delivery_lng=x.delivery_lng,customer_name=x.customer_name.strip(),customer_phone=x.customer_phone,instructions=x.instructions.strip(),weight_kg=x.weight_kg,due_at=x.due_at,state='requested',created_at=core.now(),expires_at=min(core.now()+timedelta(minutes=5),x.due_at),shopify_order_id=x.shopify_order_id,shopify_shop=x.shopify_shop)
@@ -610,3 +634,44 @@ def public_tracking(x:TrackingInput,request:Request,s:Session=Depends(core.db),_
     b=s.get(Booking,row.booking_id)
     if not b:core.err(404,'Tracking link expired or invalid')
     return {'state':booking_state(s,b),'expires_at':core.iso(row.expires_at)}
+
+
+@router.post('/driver/logout')
+def driver_market_logout(u=Depends(core.driver),s:Session=Depends(core.db)):
+    # Logout does not end attendance or cancel existing assignments.
+    row=s.scalar(select(core.User).where(core.User.id==u.id).with_for_update().execution_options(populate_existing=True))
+    opt=s.get(DriverDiscovery,row.id)
+    if opt:opt.enabled=False;opt.share_phone=False;opt.updated_at=core.now()
+    row.credential_version=(row.credential_version or 0)+1
+    audit(s,row.id,'driver_signed_out',row.id);s.commit()
+    return {'ok':True}
+
+class MerchantProfileEdit(BaseModel):
+    name:str=Field(min_length=2,max_length=120)
+    business_name:str=Field(min_length=2,max_length=160)
+
+@router.patch('/me/profile')
+def edit_merchant_profile(x:MerchantProfileEdit,m=Depends(approved),s:Session=Depends(core.db)):
+    row=s.scalar(select(Merchant).where(Merchant.id==m.id).with_for_update().execution_options(populate_existing=True))
+    if not row or row.state!='approved':core.err(403,'Merchant approval required')
+    if min(len(x.name.strip()),len(x.business_name.strip()))<2:core.err(422,'Enter valid names')
+    # Recovery contact is not changed by this endpoint.
+    row.name=x.name.strip();row.business_name=x.business_name.strip()
+    audit(s,m.id,'profile_updated',m.id);s.commit();return merchant_view(row)
+
+@router.get('/notifications')
+def merchant_notifications(m=Depends(approved),s:Session=Depends(core.db)):
+    # Only this merchant's booking audit events; no cross-account or raw audit data.
+    labels={'booking_requested':'Pickup requested','booking_accepted':'Driver accepted','booking_rejected':'Pickup declined','pickup_arrived':'Driver arrived','pickup_verified':'Package collected','booking_cancelled':'Pickup cancelled','manager_cancelled_pickup':'Pickup cancelled by management','booking_problem':'Pickup issue reported'}
+    bookings=list(s.scalars(select(Booking).where(Booking.merchant_id==m.id).order_by(Booking.created_at.desc()).limit(200)))
+    by_id={b.id:b for b in bookings}
+    if not by_id:return []
+    events=[{'id':a.id,'booking_id':a.target,'title':labels[a.action],'message':by_id[a.target].title,'at':core.iso(a.created_at)} for a in s.scalars(select(Audit).where(Audit.target.in_(by_id),Audit.action.in_(labels)).order_by(Audit.created_at.desc()).limit(200))]
+    for b in bookings:
+        state=booking_state(s,b)
+        if state in ('in_transit','completed') and b.task_id:
+            t=s.get(core.Task,b.task_id)
+            if t and t.started_at:events.append({'id':b.id+'-transit','booking_id':b.id,'title':'Delivery in progress','message':b.title,'at':core.iso(t.started_at)})
+            if state=='completed' and t and t.completed_at:events.append({'id':b.id+'-completed','booking_id':b.id,'title':'Delivery completed','message':b.title,'at':core.iso(t.completed_at)})
+        elif state=='expired':events.append({'id':b.id+'-expired','booking_id':b.id,'title':'Pickup request expired','message':b.title,'at':core.iso(b.expires_at)})
+    return sorted(events,key=lambda item:item['at'] or '',reverse=True)[:200]

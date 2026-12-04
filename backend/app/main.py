@@ -190,7 +190,7 @@ def google_maps_enabled():
  return os.getenv('KRIYA_MAP_PROVIDER','').strip().lower()=='google'
 
 def google_maps_key():
- key=os.getenv('GOOGLE_MAPS_SERVER_API_KEY','').strip()
+ key=(os.getenv('GOOGLE_MAPS_SERVER_API_KEY') or os.getenv('GOOGLE_MAPS_BACKEND_KEY') or '').strip()
  if not key:err(503,'Google Maps backend key is not configured')
  return key
 
@@ -219,7 +219,7 @@ async def google_route(a,b,c,d,mode='fastest'):
           'computeAlternativeRoutes':True,'polylineQuality':'HIGH_QUALITY',
           'languageCode':'en-IN','units':'METRIC'}
  headers={'X-Goog-Api-Key':key,'Content-Type':'application/json',
-          'X-Goog-FieldMask':'routes.distanceMeters,routes.duration,routes.staticDuration,routes.polyline.encodedPolyline,routes.description'}
+          'X-Goog-FieldMask':'routes.distanceMeters,routes.duration,routes.staticDuration,routes.polyline.encodedPolyline,routes.description,routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.startLocation'}
  try:
   async with httpx.AsyncClient(timeout=16) as client:
    response=await client.post('https://routes.googleapis.com/directions/v2:computeRoutes',json=payload,headers=headers)
@@ -237,7 +237,7 @@ async def google_route(a,b,c,d,mode='fastest'):
   return {'distance_km':round(item['distanceMeters']/1000,2),
           'duration_min':round(duration/60,1),
           'traffic_delay_min':round(max(0,duration-static)/60,1),
-          'coordinates':coords,'steps':[],
+          'coordinates':coords,'steps':[{'instruction':step.get('navigationInstruction',{}).get('instructions','Continue'),'distance_m':step.get('distanceMeters',0),'duration_sec':round(seconds(step.get('staticDuration','0s'))),'location':[step['startLocation']['latLng']['longitude'],step['startLocation']['latLng']['latitude']] if step.get('startLocation',{}).get('latLng') else []} for leg in item.get('legs',[]) for step in leg.get('steps',[])],
           'source':'Google Routes traffic-aware', 'traffic_aware':True}
  try:routes=[convert(item) for item in candidates]
  except (KeyError,TypeError,ValueError,IndexError):err(502,'Google Routes response missing required route data')
@@ -372,7 +372,9 @@ def check_shift(value):
 def health():return {'ok':True,'service':'KRIYA360','time':iso(now())}
 @app.post('/api/auth/login')
 def login(x:Login,s:Session=Depends(db)):
- u=s.scalar(select(User).where(User.phone==x.phone))
+ phone=recipient_phone(x.phone)
+ candidates=list(s.scalars(select(User).where(User.role=='driver',User.phone.in_([phone,phone[1:],phone[-10:] if phone.startswith('+91') else phone]))))
+ u=candidates[0] if len(candidates)==1 else None
  if not u or u.role!='driver' or not check_pin(x.pin,u.pin_hash):err(401,'Invalid driver phone or PIN')
  if u.active is False:err(403,'Account suspended')
  if u.role=='driver' and (not u.approved or not u.license_verified):
@@ -418,7 +420,7 @@ def onboarding_user(authorization:Optional[str]=Header(None),s:Session=Depends(d
   if body.get('scope')!='enrollment':err(403,'Not an enrollment token')
  except Exception:err(401,'Invalid or expired enrollment token')
  u=s.get(User,body['sub'])
- if not u or u.role!='driver':err(404,'Driver not found')
+ if not u or u.role!='driver' or not u.active:err(404,'Driver not found')
  if body.get('cv',0)!=(u.credential_version or 0):err(401,'Session expired. Sign in again.')
  return u
 
@@ -1186,7 +1188,7 @@ def overview(s:Session=Depends(db),_=Depends(manager)):
 @app.get('/api/performance')
 def performance(s:Session=Depends(db),_=Depends(manager)):
  result=[]
- for d in s.scalars(select(User).where(User.role=='driver')):
+ for d in s.scalars(select(User).where(User.role.in_(['driver','deleted_driver']))):
   ts=s.scalars(select(Task).where(Task.driver_id==d.id)).all();done=[t for t in ts if t.status=='completed'];approved=s.scalars(select(Expense).where(Expense.driver_id==d.id,Expense.status=='approved')).all()
   timely=sum(bool(t.due_at and t.completed_at and naive(t.completed_at)<=naive(t.due_at)) for t in done)
   result.append({'driver_id':d.id,'name':d.name,'total':len(ts),'completed':len(done),'on_time':timely,'on_time_rate':round(100*timely/len(done)) if done else None,'late_deliveries':sum(bool(t.due_at and t.completed_at and naive(t.completed_at)>naive(t.due_at)) for t in done),'avg_delay_min':round(sum(max(0,(naive(t.completed_at)-naive(t.due_at)).total_seconds()/60) for t in done if t.due_at and t.completed_at)/sum(bool(t.due_at and t.completed_at and naive(t.completed_at)>naive(t.due_at)) for t in done),1) if any(t.due_at and t.completed_at and naive(t.completed_at)>naive(t.due_at) for t in done) else None,'approved_expenses':round(sum(e.amount for e in approved),2)})
@@ -1252,7 +1254,7 @@ def _local_day(timestamp,tz):
 def _attendance_report_rows(s,driver_id=None,start=None,end=None):
  tz=ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Kolkata'))
  events=s.scalars(select(Attendance).order_by(Attendance.at.asc())).all()
- users={u.id:u for u in s.scalars(select(User).where(User.role=='driver'))}
+ users={u.id:u for u in s.scalars(select(User).where(User.role.in_(['driver','deleted_driver'])))}
  groups={};out=[]
  for e in events:
   if driver_id and e.driver_id!=driver_id:continue
@@ -1289,7 +1291,7 @@ def attendance_report(driver_id:Optional[str]=None,start:Optional[str]=None,end:
    try:datetime.strptime(val,'%Y-%m-%d')
    except ValueError:err(422,'Date format must be YYYY-MM-DD')
  rows=_attendance_report_rows(s,driver_id,start,end)
- drivers=[d for d in s.scalars(select(User).where(User.role=='driver')) if not driver_id or d.id==driver_id]
+ drivers=[d for d in s.scalars(select(User).where(User.role.in_(['driver','deleted_driver']))) if not driver_id or d.id==driver_id]
  summaries=[]
  for d in drivers:
   records=[r for r in rows if r['driver_id']==d.id]
@@ -1517,6 +1519,7 @@ async def google_rank_by_drive_time(candidates,order):
    results=response.json()
  except (httpx.HTTPError,ValueError):err(502,'Google Route Matrix unavailable; ranking not changed')
  if not isinstance(results,list):err(502,'Google Route Matrix returned an invalid response')
+ matched=0
  for row in results:
   if row.get('condition')!='ROUTE_EXISTS':continue
   index=row.get('originIndex')
@@ -1526,13 +1529,14 @@ async def google_rank_by_drive_time(candidates,order):
    seconds=float(str(row['duration']).removesuffix('s'))
    km=float(row['distanceMeters'])/1000
   except (TypeError,KeyError,ValueError):continue
+  matched+=1
   item['road_eta_min']=round(seconds/60,1)
   item['distance_to_pickup_km']=round(km,2)
   item['distance_type']='google_traffic_aware_road'
   item['score']=round((0 if item['on_shift'] else 100)+(0 if item['gps_fresh'] else 40)+seconds/60+item['queued_tasks']*15+(20 if item['active_task'] else 0),2)
   item['reasons'].append('Google traffic-aware road ETA')
  candidates.sort(key=lambda x:(x['score'],x['name']))
- return candidates,True
+ return candidates,matched>0
 
 @app.get('/api/orders/{order_id}/recommendations')
 async def recommend_order(order_id:str,s:Session=Depends(db),_=Depends(manager)):
@@ -1580,3 +1584,6 @@ app.include_router(shopify_marketplace.router)
 from . import recovery
 Base.metadata.create_all(engine)
 app.include_router(recovery.router)
+
+from . import account_removal
+app.include_router(account_removal.router)

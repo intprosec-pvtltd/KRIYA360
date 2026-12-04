@@ -1,7 +1,14 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+val mapsProperties = Properties().apply {
+    val file = rootProject.file("maps.local.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
 }
 
 android {
@@ -16,7 +23,7 @@ android {
     }
 
     defaultConfig {
-        manifestPlaceholders["KRIYA_GOOGLE_ANDROID_MAPS_KEY"] = System.getenv("KRIYA_GOOGLE_ANDROID_MAPS_KEY") ?: ""
+        manifestPlaceholders["KRIYA_GOOGLE_ANDROID_MAPS_KEY"] = System.getenv("KRIYA_GOOGLE_ANDROID_MAPS_KEY") ?: mapsProperties.getProperty("KRIYA_GOOGLE_ANDROID_MAPS_KEY", "")
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.example.kriya360_driver"
         // You can update the following values to match your application needs.

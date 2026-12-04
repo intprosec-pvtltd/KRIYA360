@@ -29,7 +29,7 @@ def identity(s,x):
         mp.feature()
         identifier=core.normalized_email(x.identifier)
         user=s.scalar(select(mp.Merchant).where(mp.Merchant.email==identifier))
-        return identifier,user if user and user.state!='suspended' else None
+        return identifier,user if user and user.state not in ('suspended','deleted') else None
     identifier=core.recipient_phone(x.identifier)
     candidates=list(s.scalars(select(core.User).where(core.User.role=='driver',core.User.phone.in_([identifier,identifier[1:],identifier[-10:] if identifier.startswith('+91') else identifier]))))
     return identifier,candidates[0] if len(candidates)==1 and candidates[0].active else None
@@ -100,3 +100,10 @@ def confirm(x:Finish,request:Request,s:Session=Depends(core.db)):
     if x.role=='merchant':user.password_hash=core.hash_pin(x.new_secret);user.session_version+=1
     else:user.pin_hash=core.hash_pin(x.new_secret);user.pin_change_required=False;user.credential_version=(user.credential_version or 0)+1
     s.commit();return {'ok':True}
+
+
+@router.get('/status')
+def recovery_status(_=Depends(core.manager)):
+    enabled=os.getenv('KRIYA_RECOVERY_ENABLED','false').lower()=='true'
+    names={'driver':('TWILIO_ACCOUNT_SID','TWILIO_AUTH_TOKEN','TWILIO_FROM_NUMBER'),'merchant':('SMTP_HOST','SMTP_USERNAME','SMTP_PASSWORD','SMTP_FROM')}
+    return {'enabled':enabled,'providers':{role:{'configured':enabled and all(os.getenv(n,'').strip() for n in required),'missing':[n for n in required if not os.getenv(n,'').strip()]} for role,required in names.items()},'note':'Configuration presence does not prove SMS or email delivery.'}
